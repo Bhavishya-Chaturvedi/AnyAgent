@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Supersede in-flight runs for the same ref. A push to a branch that is already
+  # building should cancel the stale run rather than queue behind it.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.8.14"
+
+jobs:
+  static:
+    name: Lint, types and architecture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --frozen
+
+      - name: Format check
+        run: uv run ruff format --check .
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Types
+        run: uv run mypy packages apps tests
+
+      # The layer stack in .importlinter is only real because this step exists.
+      # An illegal cross-layer import fails the build here, not in review.
+      - name: Architecture boundaries
+        run: uv run lint-imports
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: anyagent
+          POSTGRES_PASSWORD: anyagent
+          POSTGRES_DB: anyagent_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U anyagent -d anyagent_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      ANYAGENT_ENVIRONMENT: test
+      ANYAGENT_DATABASE__DSN: postgresql+asyncpg://anyagent:anyagent@localhost:5432/anyagent_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --frozen
+
+      - name: Generate ephemeral secrets
+        # Never committed, never reused between runs. A fixed CI secret is the
+        # one that gets copied into a real .env because it already works.
+        run: |
+          {
+            echo "ANYAGENT_SECURITY__JWT_SECRET=$(python -c 'import secrets;print(secrets.token_urlsafe(48))')"
+            echo "ANYAGENT_SECURITY__CREDENTIAL_ENCRYPTION_KEY=$(python -c 'import secrets;print(secrets.token_urlsafe(48))')"
+          } >> "$GITHUB_ENV"
+
+      - name: Migrations apply cleanly
+        run: uv run alembic upgrade head
+        env:
+          ANYAGENT_DATABASE__DSN: postgresql+asyncpg://anyagent:anyagent@localhost:5432/anyagent_test
+
+      # A migration that cannot be reversed cannot be rolled back in an incident.
+      - name: Migrations reverse cleanly
+        run: |
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+        env:
+          ANYAGENT_DATABASE__DSN: postgresql+asyncpg://anyagent:anyagent@localhost:5432/anyagent_test
+
+      # Autogenerate must produce nothing: if it does, the models and the
+      # migrations have diverged and the next deploy will surprise someone.
+      - name: Schema matches the models
+        run: |
+          uv run alembic check
+        env:
+          ANYAGENT_DATABASE__DSN: postgresql+asyncpg://anyagent:anyagent@localhost:5432/anyagent_test
+
+      - name: Unit and contract tests
+        run: uv run pytest -m "unit or contract" -q
+
+      - name: Integration tests
+        run: uv run pytest -m integration -q
+
+  build:
+    name: Container builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          load: true
+          tags: anyagent:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image starts and reports healthy
+        run: |
+          docker run --rm -d --name anyagent-ci \
+            -e ANYAGENT_ENVIRONMENT=test \
+            -e ANYAGENT_SECURITY__JWT_SECRET="$(python -c 'import secrets;print(secrets.token_urlsafe(48))')" \
+            -e ANYAGENT_SECURITY__CREDENTIAL_ENCRYPTION_KEY="$(python -c 'import secrets;print(secrets.token_urlsafe(48))')" \
+            -p 8000:8000 anyagent:ci
+          for _ in $(seq 1 30); do
+            if curl --fail --silent http://localhost:8000/health; then
+              docker rm -f anyagent-ci
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "container never became healthy"
+          docker logs anyagent-ci
+          docker rm -f anyagent-ci
+          exit 1

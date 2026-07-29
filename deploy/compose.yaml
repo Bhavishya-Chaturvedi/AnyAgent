@@ -1,0 +1,123 @@
+# Anyagent MVP.
+#
+#   cp deploy/.env.example deploy/.env      # optional — it runs without a key
+#   docker compose -f deploy/compose.yaml up
+#   open http://localhost:8000
+#
+# One Postgres serves as relational store, work queue (FOR UPDATE SKIP LOCKED)
+# and pub/sub bus (LISTEN/NOTIFY). ADR-0003 records why that is one service.
+
+name: anyagent
+
+x-app-env: &app-env
+  ANYAGENT_ENVIRONMENT: local
+  ANYAGENT_DATABASE__DSN: postgresql+asyncpg://anyagent:${POSTGRES_PASSWORD:-anyagent}@postgres:5432/anyagent
+  # Defaulted so `up` works on a clean checkout. The settings validator still
+  # refuses weak values, and production requires them to be set explicitly.
+  # The gate. Without it the API is open to anyone who finds the URL, and the
+  # connectors are real Gmail and GitHub accounts.
+  ANYAGENT_SECURITY__ACCESS_PASSWORD: ${ACCESS_PASSWORD:?set ACCESS_PASSWORD in deploy/.env}
+  ANYAGENT_BUDGET__MAX_TOKENS_PER_RUN: ${MAX_TOKENS_PER_RUN:-120000}
+  ANYAGENT_BUDGET__MAX_LLM_CALLS_PER_RUN: ${MAX_LLM_CALLS_PER_RUN:-25}
+  ANYAGENT_BUDGET__MAX_RUNS_PER_HOUR: ${MAX_RUNS_PER_HOUR:-30}
+  ANYAGENT_SECURITY__JWT_SECRET: ${ANYAGENT_SECURITY__JWT_SECRET:-dev-only-insecure-jwt-secret-value-0123456789}
+  ANYAGENT_SECURITY__CREDENTIAL_ENCRYPTION_KEY: ${ANYAGENT_SECURITY__CREDENTIAL_ENCRYPTION_KEY:-dev-only-insecure-encryption-key-0123456789}
+  ANYAGENT_OBSERVABILITY__LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  ANYAGENT_OBSERVABILITY__JSON_LOGS: ${JSON_LOGS:-false}
+  # Which provider to use. All of them speak the OpenAI wire format, so this is
+  # the only line that changes when switching. Absent a usable key the worker
+  # falls back to the echo provider, which cannot call tools.
+  ANYAGENT_PROVIDERS__DEFAULT_PROVIDER: ${LLM_PROVIDER:-openrouter}
+  ANYAGENT_PROVIDERS__OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  ANYAGENT_PROVIDERS__OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openai/gpt-4o-mini}
+  # Tried when the primary returns a retryable error. Free models rate limit
+  # under ordinary load, and a four-agent run needs four or more calls.
+  ANYAGENT_PROVIDERS__FALLBACK_MODEL: ${FALLBACK_MODEL:-}
+  ANYAGENT_PROVIDERS__NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+  ANYAGENT_PROVIDERS__NVIDIA_MODEL: ${NVIDIA_MODEL:-meta/llama-3.3-70b-instruct}
+  ANYAGENT_PROVIDERS__GROQ_API_KEY: ${GROQ_API_KEY:-}
+  ANYAGENT_PROVIDERS__OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  ANYAGENT_PROVIDERS__OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1:8b}
+  # Connectors. Absent tokens simply mean the tool is not registered, so the
+  # model is never offered something that cannot work.
+  ANYAGENT_CONNECTORS__SLACK_BOT_TOKEN: ${ANYAGENT_CONNECTORS__SLACK_BOT_TOKEN:-}
+  ANYAGENT_CONNECTORS__GMAIL_ADDRESS: ${ANYAGENT_CONNECTORS__GMAIL_ADDRESS:-}
+  ANYAGENT_CONNECTORS__GMAIL_APP_PASSWORD: ${ANYAGENT_CONNECTORS__GMAIL_APP_PASSWORD:-}
+  ANYAGENT_CONNECTORS__GITHUB_TOKEN: ${ANYAGENT_CONNECTORS__GITHUB_TOKEN:-}
+  ANYAGENT_CONNECTORS__MAX_TOOL_ITERATIONS: ${ANYAGENT_CONNECTORS__MAX_TOOL_ITERATIONS:-8}
+
+x-app-build: &app-build
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+
+services:
+  postgres:
+    # Pinned, not :latest — a rebuilt container must never arrive on a new major
+    # version pointing at a data directory it cannot read.
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: anyagent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-anyagent}
+      POSTGRES_DB: anyagent
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # -U and -d are required: without them pg_isready checks the root role and
+      # reports ready before the application database exists.
+      test: ["CMD-SHELL", "pg_isready -U anyagent -d anyagent"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+  migrate:
+    <<: *app-build
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # A one-shot job, not a service. Migrating from the api entrypoint means
+    # every replica races the same migration on every deploy.
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+
+  api:
+    <<: *app-build
+    environment: *app-env
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # Liveness, not readiness: a brief Postgres blip should not make compose
+      # restart a perfectly healthy api process.
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    <<: *app-build
+    environment: *app-env
+    # Lets ANYAGENT_PROVIDERS__OLLAMA_BASE_URL reach a model running on the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["python", "-m", "anyagent.worker"]
+    # Scale freely: `docker compose up --scale worker=3`. Leases make that safe —
+    # workers skip rows other workers hold rather than contending for them.
+    restart: unless-stopped
+    # Give an in-flight node time to commit on shutdown rather than being killed
+    # and re-executed by whoever picks up the expired lease.
+    stop_grace_period: 30s
+
+volumes:
+  postgres-data:

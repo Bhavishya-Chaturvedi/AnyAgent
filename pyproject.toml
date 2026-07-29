@@ -1,0 +1,173 @@
+[project]
+name = "anyagent-workspace"
+version = "0.1.0"
+description = "Anyagent — durable, event-driven multi-agent orchestration platform"
+requires-python = ">=3.12"
+dependencies = [
+    "anyagent-core",
+    "anyagent-observability",
+    "anyagent-persistence",
+    "anyagent-orchestrator",
+    "anyagent-providers",
+    "anyagent-tools",
+    "anyagent-agents",
+    "anyagent-api",
+    "anyagent-worker",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8.0",
+    "mypy>=1.13",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "import-linter>=2.1",
+    "testcontainers[postgres]>=4.8",
+    "httpx>=0.27",
+    "types-python-dateutil>=2.9",
+    "httpx2>=2.9.1",
+]
+
+# The workspace root is a virtual aggregator, not an installable distribution.
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["packages/*", "apps/api", "apps/worker"]
+
+[tool.uv.sources]
+anyagent-core = { workspace = true }
+anyagent-observability = { workspace = true }
+anyagent-persistence = { workspace = true }
+anyagent-orchestrator = { workspace = true }
+anyagent-providers = { workspace = true }
+anyagent-tools = { workspace = true }
+anyagent-agents = { workspace = true }
+anyagent-api = { workspace = true }
+anyagent-worker = { workspace = true }
+
+# ---------------------------------------------------------------------------
+# Lint / format
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["packages/*/src", "apps/*/src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",    # pycodestyle
+    "F",         # pyflakes
+    "I",         # isort
+    "N",         # pep8-naming
+    "UP",        # pyupgrade
+    "B",         # bugbear
+    "A",         # builtins shadowing
+    "C4",        # comprehensions
+    "DTZ",       # naive datetimes — important: all timestamps must be tz-aware
+    "T20",       # no print()
+    "SIM",       # simplify
+    "TCH",       # type-checking imports
+    "PTH",       # use pathlib
+    "S",         # bandit — this system holds OAuth tokens and executes tool calls
+    "BLE",       # no blind `except Exception` outside deliberate boundaries
+    "RUF",
+]
+ignore = [
+    "B008",   # FastAPI Depends() in defaults is idiomatic
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Assertions are the point of a test; hard-coded "secrets" in fixtures are fake.
+"tests/**" = ["S101", "S105", "S106"]
+# FastAPI evaluates route-handler parameter annotations at runtime to build the
+# dependency graph, so `Annotated[..., Depends(...)]` imports cannot move into a
+# TYPE_CHECKING block.
+"apps/*/src/anyagent/*/routes/*" = ["TC001", "TC002", "TC003"]
+# Migrations are generated, and their imports are used at runtime by Alembic's
+# op.* calls rather than only in annotations.
+"**/migrations/**" = ["E501", "N806", "TC001", "TC002", "TC003"]
+# Port modules mix `Protocol` definitions (whose annotations are never evaluated
+# at runtime) with the small Pydantic models those protocols exchange. The TC
+# autofix cannot tell them apart reliably, and moving an import a Pydantic model
+# needs into `if TYPE_CHECKING:` turns a lint fix into a startup crash. The rules
+# stay on everywhere else, where they still catch genuine cycle risk.
+"packages/*/src/anyagent/*/ports/*" = ["TC001", "TC003"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["anyagent"]
+
+# Pydantic resolves annotations at runtime to build validators, so the TC rules
+# must not push these imports into `if TYPE_CHECKING:` blocks — doing so turns a
+# lint "fix" into a startup crash.
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = [
+    "pydantic.BaseModel",
+    "pydantic_settings.BaseSettings",
+    "anyagent.core.models.common.DomainModel",
+    "anyagent.core.models.common.MutableModel",
+    "anyagent.core.models.common.Timestamped",
+    # SQLAlchemy resolves `Mapped[...]` annotations at mapper-configuration time,
+    # so declarative models need the same treatment as Pydantic ones.
+    "sqlalchemy.orm.DeclarativeBase",
+    "anyagent.persistence.base.Base",
+]
+
+# ---------------------------------------------------------------------------
+# Types
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+no_implicit_reexport = true
+plugins = ["pydantic.mypy"]
+# `anyagent` is a PEP 420 namespace split across several distributions, so mypy
+# needs both flags to map a file path back to one module name. Without them it
+# sees packages/core/src/anyagent/core/config.py as both `core.config` and
+# `anyagent.core.config` and refuses to continue.
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = [
+    "packages/core/src",
+    "packages/observability/src",
+    "packages/persistence/src",
+    "packages/orchestrator/src",
+    "packages/providers/src",
+    "packages/tools/src",
+    "packages/agents/src",
+    "apps/api/src",
+    "apps/worker/src",
+]
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = ["alembic.*", "testcontainers.*", "asyncpg.*", "psutil.*"]
+ignore_missing_imports = true
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+markers = [
+    "unit: fast, no I/O",
+    "contract: port conformance suites run against every adapter",
+    "integration: requires a real Postgres",
+    "workflow: full graph execution with a stubbed LLM",
+    "chaos: fault-injection tests",
+    "e2e: full stack via Playwright",
+]
+filterwarnings = [
+    "error",
+    # PyJWT warns when a test signs with a deliberately weak key. The test is
+    # asserting that a forged token is REJECTED, so the weak key is the point.
+    "ignore::UserWarning:jwt.*",
+]

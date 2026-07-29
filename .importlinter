@@ -1,0 +1,58 @@
+; Architectural boundaries, enforced in CI.
+;
+; Run locally with:  uv run lint-imports
+
+[importlinter]
+root_packages =
+    anyagent
+include_external_packages = False
+
+; ---------------------------------------------------------------------------
+; The layer stack. Higher layers may import lower layers; never the reverse.
+; ---------------------------------------------------------------------------
+[importlinter:contract:layers]
+name = Layered architecture
+type = layers
+layers =
+    anyagent.api | anyagent.worker
+    anyagent.agents
+    anyagent.providers | anyagent.tools
+    anyagent.orchestrator
+    anyagent.persistence
+    anyagent.observability
+    anyagent.core
+
+; ---------------------------------------------------------------------------
+; core is the dependency floor. It defines domain models and ports and knows
+; about nothing else. If this breaks, a port has leaked an implementation.
+; ---------------------------------------------------------------------------
+[importlinter:contract:core-is-independent]
+name = core depends on nothing inside anyagent
+type = forbidden
+source_modules =
+    anyagent.core
+forbidden_modules =
+    anyagent.api
+    anyagent.worker
+    anyagent.orchestrator
+    anyagent.agents
+    anyagent.providers
+    anyagent.tools
+    anyagent.persistence
+    anyagent.observability
+
+; ---------------------------------------------------------------------------
+; The orchestrator is a generic execution engine. It resolves the model through
+; the LLMProvider port in core; the composition root injects the concrete
+; adapter. If the engine ever names a specific agent or provider, the plugin
+; architecture is already broken.
+; ---------------------------------------------------------------------------
+[importlinter:contract:orchestrator-is-generic]
+name = orchestrator talks to ports, never to implementations
+type = forbidden
+source_modules =
+    anyagent.orchestrator
+forbidden_modules =
+    anyagent.agents
+    anyagent.providers
+    anyagent.tools
