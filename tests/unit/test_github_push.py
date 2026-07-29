@@ -20,6 +20,10 @@ from anyagent.core.ports.tool import ApprovalRequired, ToolContext
 from anyagent.tools.github import GitHubDraftCommit, GitHubPush
 from anyagent.tools.registry import ToolRegistry
 
+#: CI selects by marker. An unmarked test is silently skipped there while
+#: passing locally, which is worse than one that fails.
+pytestmark = pytest.mark.unit
+
 
 class FakeGitHub:
     """Replays GitHub's REST surface for the paths the push tool touches."""

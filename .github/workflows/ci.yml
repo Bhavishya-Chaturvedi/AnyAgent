@@ -107,11 +107,17 @@ jobs:
         env:
           ANYAGENT_DATABASE__DSN: postgresql+asyncpg://anyagent:anyagent@localhost:5432/anyagent_test
 
-      - name: Unit and contract tests
-        run: uv run pytest -m "unit or contract" -q
-
-      - name: Integration tests
-        run: uv run pytest -m integration -q
+      # Everything except the Playwright suite, which needs the full stack up
+      # and runs separately.
+      #
+      # Deliberately not `-m "unit or contract"` and a second `-m integration`.
+      # That split had two failure modes and hit both: the integration tier was
+      # empty, so pytest exited 5 and failed the build for having nothing to do;
+      # and a test file that forgot its marker was silently skipped in CI while
+      # passing locally — green, and not actually run. Selecting by exclusion
+      # means a new test is included by default and has to be opted *out*.
+      - name: Tests
+        run: uv run pytest -m "not e2e" -q
 
   build:
     name: Container builds
@@ -134,8 +140,13 @@ jobs:
 
       - name: Image starts and reports healthy
         run: |
+          # The access password is required, not optional: the app refuses to
+          # start without one rather than coming up unguarded. This step used to
+          # omit it and fail, which was the gate doing its job — so it is
+          # generated here like the other two secrets, never hardcoded.
           docker run --rm -d --name anyagent-ci \
             -e ANYAGENT_ENVIRONMENT=test \
+            -e ANYAGENT_SECURITY__ACCESS_PASSWORD="$(python -c 'import secrets;print(secrets.token_urlsafe(24))')" \
             -e ANYAGENT_SECURITY__JWT_SECRET="$(python -c 'import secrets;print(secrets.token_urlsafe(48))')" \
             -e ANYAGENT_SECURITY__CREDENTIAL_ENCRYPTION_KEY="$(python -c 'import secrets;print(secrets.token_urlsafe(48))')" \
             -p 8000:8000 anyagent:ci

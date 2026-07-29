@@ -25,6 +25,10 @@ from anyagent.core.models.run import RunState
 from anyagent.core.ports.tool import ToolResult
 from anyagent.orchestrator.services import NodeServices
 
+#: CI selects by marker. An unmarked test is silently skipped there while
+#: passing locally, which is worse than one that fails.
+pytestmark = pytest.mark.unit
+
 
 class RecordingProvider:
     """Captures every request, and replies with a scripted turn."""

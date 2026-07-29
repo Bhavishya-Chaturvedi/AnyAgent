@@ -128,7 +128,13 @@ class Engine:
             max_tokens_per_run=self._max_tokens_per_run,
             max_llm_calls_per_run=self._max_llm_calls_per_run,
         )
-        execution = NodeExecution(node_id=node_id, status=NodeStatus.RUNNING)
+        # ``entered`` has already counted this visit, so the first pass is 1.
+        # A node that parks for approval and resumes runs more than once, and
+        # without this every segment would be recorded as attempt 1 — three rows
+        # claiming to be the same one.
+        execution = NodeExecution(
+            node_id=node_id, status=NodeStatus.RUNNING, attempt=entered.visits(node_id)
+        )
 
         # Mark the run running before any work begins. Writing status only on
         # completion leaves a run that takes a minute sitting at "pending", which
@@ -147,7 +153,7 @@ class Engine:
             heartbeat.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat
-            await self._park_for_approval(lease, entered, seq, services, pending)
+            await self._park_for_approval(lease, entered, seq, services, execution, pending)
             return
         except Exception as exc:
             heartbeat.cancel()
@@ -202,6 +208,7 @@ class Engine:
         state: RunState,
         seq: int,
         services: NodeServices,
+        execution: NodeExecution,
         pending: ApprovalRequired,
     ) -> None:
         """Park the run on a human decision.
@@ -229,6 +236,17 @@ class Engine:
             status=RunStatus.WAITING,
             enqueue_next=False,
             approval=pending,
+            # Recorded even though the node has not finished. An agent that runs,
+            # proposes an action and parks has done real work and spent real
+            # tokens; omitting the row made the per-agent totals disagree with
+            # llm_calls on precisely the runs that used the approval gate — the
+            # ones where the accounting is most worth trusting.
+            execution=execution.complete(
+                NodeStatus.WAITING,
+                output=f"paused for approval: {pending.tool_name}",
+                usage=services.total_usage,
+                cost=services.total_cost,
+            ),
         )
 
         await self._emit(

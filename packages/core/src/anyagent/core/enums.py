@@ -57,13 +57,18 @@ class NodeStatus(StrEnum):
 
     PENDING = "pending"
     RUNNING = "running"
+    #: Stopped partway through, waiting on a human decision. The node *will*
+    #: resume, so this is not an outcome — but the segment that ran before the
+    #: pause really did run, and it spent tokens that have to be attributable
+    #: to the agent that spent them.
+    WAITING = "waiting"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
     @property
     def is_terminal(self) -> bool:
-        return self is not NodeStatus.PENDING and self is not NodeStatus.RUNNING
+        return self not in (NodeStatus.PENDING, NodeStatus.RUNNING, NodeStatus.WAITING)
 
 
 class WorkItemStatus(StrEnum):

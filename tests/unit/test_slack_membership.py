@@ -17,6 +17,10 @@ import pytest
 
 from anyagent.tools.slack import NotInChannelError, _call_in_channel
 
+#: CI selects by marker. An unmarked test is silently skipped there while
+#: passing locally, which is worse than one that fails.
+pytestmark = pytest.mark.unit
+
 
 class FakeSlack:
     """Scripts one reply per method call, in order."""
